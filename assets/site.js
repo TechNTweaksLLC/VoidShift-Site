@@ -17,9 +17,7 @@
 
   const still = matchMedia('(prefers-reduced-motion: reduce)');
   const plain = () => root.classList.remove('pour'); // every picture simply shows
-  const board = document.createElement('canvas');
-  const gl = !still.matches && 'IntersectionObserver' in window && board.getContext('webgl2', { antialias: false, powerPreference: 'low-power' });
-  if (!gl) return plain();
+  if (still.matches || !('IntersectionObserver' in window)) return plain();
 
   const VERT = `#version 300 es
   void main() { vec2 v = vec2((gl_VertexID << 1) & 2, gl_VertexID & 2); gl_Position = vec4(v * 2. - 1., 0, 1); }`;
@@ -64,27 +62,37 @@
     color = texture(pic, clamp(q, -half_, half_) / (2. * half_) + .5, -.6) * ink;
   }`;
 
-  const program = gl.createProgram();
-  for (const [type, src] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, FRAG]]) {
-    const s = gl.createShader(type);
-    gl.shaderSource(s, src);
-    gl.compileShader(s);
-    gl.attachShader(program, s);
-  }
-  gl.linkProgram(program);
-  if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return plain();
-  gl.useProgram(program);
-  gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
-  const at = Object.fromEntries(['pane', 'box', 'melt', 'time', 'corner'].map(n => [n, gl.getUniformLocation(program, n)]));
+  // Each picture draws straight to its own canvas. Copying frames out of a shared one stalls Safari.
+  const surface = pane => {
+    const gl = pane.getContext('webgl2', { antialias: false, powerPreference: 'low-power' });
+    if (!gl) return null;
+    const program = gl.createProgram();
+    for (const [type, src] of [[gl.VERTEX_SHADER, VERT], [gl.FRAGMENT_SHADER, FRAG]]) {
+      const s = gl.createShader(type);
+      gl.shaderSource(s, src);
+      gl.compileShader(s);
+      gl.attachShader(program, s);
+    }
+    gl.linkProgram(program);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) return null;
+    gl.useProgram(program);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
+    return { gl, at: Object.fromEntries(['pane', 'box', 'melt', 'time', 'corner'].map(n => [n, gl.getUniformLocation(program, n)])) };
+  };
 
   const mark = document.querySelector('[data-liquid-mark]'), live = new Map();
   let queued = false;
 
+  const free = ({ gl }) => gl.getExtension('WEBGL_lose_context')?.loseContext(); // browsers allow only a few at once
+
   const start = async img => {
     try { await img.decode(); } catch { img.classList.add('dry'); return; }
     if (!root.classList.contains('pour')) return;
-    const tex = gl.createTexture(), pane = document.createElement('canvas');
-    gl.bindTexture(gl.TEXTURE_2D, tex);
+    if (live.size > 5) { img.classList.add('dry'); return; } // Android allows 8 surfaces, background included
+    const pane = document.createElement('canvas'), made = surface(pane);
+    if (!made) return stop();
+    const { gl, at } = made;
+    gl.bindTexture(gl.TEXTURE_2D, gl.createTexture());
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
     gl.generateMipmap(gl.TEXTURE_2D);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR);
@@ -92,28 +100,26 @@
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     pane.className = 'pane';
     pane.setAttribute('aria-hidden', 'true');
-    live.set(img, { tex, pane, pen: pane.getContext('2d'), born: performance.now(), left: 0 });
+    pane.addEventListener('webglcontextlost', () => { if (live.get(img)?.pane === pane) stop(); });
+    live.set(img, { pane, gl, at, born: performance.now(), left: 0 });
     queue();
   };
 
-  const paint = (img, { tex, pane, pen }, melt, now) => {
+  const paint = (img, { pane, gl, at }, melt, now) => {
     const r = img.getBoundingClientRect(), o = img.offsetParent.getBoundingClientRect();
-    const k = Math.min(devicePixelRatio || 1, 2), mx = r.width * .3, my = r.width * .22; // room for strands to spill
+    const mx = r.width * .3, my = r.width * .22; // room for strands to spill
+    if (r.bottom + my < 0 || r.top - my > innerHeight) return; // out of sight
+    const k = Math.min(devicePixelRatio || 1, 2, Math.max(img.naturalWidth / r.width, 1)); // no sharper than the file
     const w = Math.round((r.width + 2 * mx) * k), h = Math.round((r.height + 2 * my) * k);
     if (pane.width !== w || pane.height !== h) { pane.width = w; pane.height = h; }
-    if (board.width < w) board.width = w;
-    if (board.height < h) board.height = h;
     pane.style.cssText = `left:${r.left - o.left - mx}px;top:${r.top - o.top - my}px;width:${r.width + 2 * mx}px;height:${r.height + 2 * my}px`;
     gl.viewport(0, 0, w, h);
-    gl.bindTexture(gl.TEXTURE_2D, tex);
     gl.uniform2f(at.pane, w, h);
     gl.uniform2f(at.box, r.width * k, r.height * k);
     gl.uniform1f(at.melt, melt);
     gl.uniform1f(at.time, now / 1000 % 900);
     gl.uniform1f(at.corner, parseFloat(getComputedStyle(img).borderTopLeftRadius) / 100 || 0);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
-    pen.clearRect(0, 0, w, h);
-    pen.drawImage(board, 0, board.height - h, w, h, 0, 0, w, h);
     if (!pane.isConnected) img.offsetParent.append(pane);
   };
 
@@ -128,7 +134,7 @@
       img.classList.toggle('dry', !melt);
       if (melt) { paint(img, it, melt, now); busy ||= age < 1 || melt < 1; continue; }
       it.pane.remove();
-      if (img !== mark) { gl.deleteTexture(it.tex); live.delete(img); }
+      if (img !== mark) { live.delete(img); free(it); }
     }
     if (busy) queue();
   };
@@ -143,11 +149,11 @@
   const stop = () => {
     plain();
     seen.disconnect();
-    for (const { pane } of live.values()) pane.remove();
+    const all = [...live.values()];
     live.clear();
+    for (const it of all) { it.pane.remove(); free(it); }
   };
   still.addEventListener('change', stop);
-  board.addEventListener('webglcontextlost', stop);
 
   // The ring at the end of a page melts before the next page opens.
   const next = document.querySelector('.next');
